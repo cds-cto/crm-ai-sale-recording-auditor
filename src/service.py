@@ -2,10 +2,13 @@
 import requests
 import configparser
 import os
-from datetime import datetime, time, timedelta, timezone
+import time
+from datetime import datetime, timedelta, timezone
 import re
 import json
 import pytz
+import base64
+import csv
 
 # ******* Project Imports
 from constant import TRANSACTION_CODES
@@ -17,7 +20,7 @@ from reporting_service import ReportingService
 from transcribe_service import TranscribeService
 from validation_service import ValidationService
 from sqlconnect import SqlConnect
-from auditor_service import AuditorService
+from auditor_service import AuditorService, AuditPermanentError
 
 
 class AISaleService:
@@ -27,6 +30,18 @@ class AISaleService:
         config = configparser.ConfigParser()
         config.read(config_file_path)
         self.TRANS_CODE = TRANSACTION_CODES()
+        # DRY_RUN=1: audit everything but write nothing (no Mongo log, no Make.com, no Google Chat)
+        self.dry_run = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes")
+        if self.dry_run:
+            # Results go to a CSV (one row per flag, like the sheet) + one transcript file per call,
+            # so an auditor can review the output before anything goes live.
+            stamp = datetime.now().strftime("%Y%m%d_%H%M")
+            base = os.environ.get("DRY_RUN_DIR") or os.path.join(os.path.dirname(self.current_folder), "dry_run_output")
+            self.dry_run_dir = os.path.join(base, stamp)
+            self.dry_run_csv = os.path.join(self.dry_run_dir, "results.csv")
+            os.makedirs(os.path.join(self.dry_run_dir, "transcripts"), exist_ok=True)
+            print("*** DRY RUN: nothing is written to Mongo, Make.com or Google Chat ***")
+            print(f"*** DRY RUN: results -> {self.dry_run_csv} ***")
 
     # ********************************************************************************************************
     # Get External IP
@@ -201,8 +216,9 @@ class AISaleService:
             config_file="config.ini", config_name="CRM"
         )
 
-        # ********  Init Auditor Service
-        self.auditor_service = AuditorService()
+        # ********  Init Auditor Service (Deepgram + LLM, replaces the n8n webhook)
+        self.auditor_service = AuditorService(config_file="config.ini")
+        self.auditor_service.check_access()  # stop now if the OpenAI key/model is wrong
 
         # ********  Init Validation Service
         self.validation_service = ValidationService()
@@ -237,228 +253,89 @@ class AISaleService:
         self.handleTask(recordings=recordings)
 
     # ********************************************************************************************************
-    # Solo Handling
+    # Mongo log helpers
     # ********************************************************************************************************
-    def handling(self, recording: RecordingModel, general_error_list: str):
-        # ********  Check existing in mongo
-        if self.ai_sale_logs.collection.find_one(
-            {"document_id": recording.document_id}
-        ):
-            return self.TRANS_CODE.GENERAL.ERROR_CODE.X100
-
-        # ******** validate audio file
-        if not self.validation_service.valid_audio_file(
-            file_path=recording.document_name
-        ):
-            recording.success = False
-            recording.error_code_list = [
-                {
-                    "error_code": "N/A",
-                    "error_message": self.TRANS_CODE.GENERAL.ERROR_CODE.F101,
-                    "error_reference": [{
-                        "time_occurred": "00:00",
-                        "entity": "recording",
-                        "transcript": "",
-                        "detail": "File Uploaded Is Not An Audio File"
-                    },],
-                }
-            ]
-            recording.duration = 0
-            recording.transcript = None
-
-            document = {
-                    "document_name": recording.document_name,
-                    "document_id": recording.document_id,
-                    "document_title": recording.document_title,
-                    "profile_id": recording.profile_id,
-                    "first_name": recording.first_name,
-                    "last_name": recording.last_name,
-                    "sale_company": recording.sale_company,
-                    "sale_employee_id": recording.sale_employee_id,
-                    "sale_employee_name": recording.sale_employee_name,
-                    "document_uploaded_by_id": recording.document_uploaded_by_id,
-                    "document_uploaded_by_name": recording.document_uploaded_by_name,
-                    "document_uploaded_at": recording.document_uploaded_at,
-                    "success": recording.success,
-                    "duration": recording.duration,
-                    "transcript": recording.transcript,
-                    "error_code_list": recording.error_code_list,
-                    "created_at": datetime.now(pytz.utc),
-                    "modified_at": datetime.now(pytz.utc),
-                }
-            self.ai_sale_logs.collection.insert_one(document=document)
-            return self.TRANS_CODE.GENERAL.ERROR_CODE.F101
-
-        # ********  Get Recording URL
-        print("   -> Fetching recording URL and computing settlement figures...")
-        recording.recording_url = self.crm_api_service.get_recordings_url(
-            document_id=recording.document_id
-        )
-
-        # ********  Download Recording
-        # self.crm_api_service.download_recording(recording=recording)
-
-        # # ********  Transcribe Recording
-        # self.transcribe_service.process(recording=recording)
-
-        # # ********  Calculate Weight Percentage
-        recording.weight_percentage = self.crm_api_service.calculate_weight_percentage(
-            profile_id=recording.profile_id
-        )
-        recording.estimated_pay_off_amount = self.crm_api_service.calculate_estimated_pay_off_amount(
-            recording=recording
-        )
-
-        # # ********  GPT process
-        # gpt_response = self.gpt_service.process(
-        #     recording=recording, general_error_list=general_error_list
-        # )
-
-        # gpt_response = json.loads(gpt_response)
-
-        # # ********  Validate Transcript
-        # validation_result = self.validation_service.validate_all(
-        #     summary_dict=summary_dict
-        # )
-        print("   -> Sending to auditor webhook, waiting for result (this can take a few minutes)...")
-        response = self.auditor_service.process(recording=recording)
-        print(f"   -> Auditor responded with HTTP {response.status_code}")
-
-        if response.status_code != 200:
-            print(response.text)
-            recording.success = False
-            recording.error_code_list = [
-                {
-                    "error_code": "N/A",
-                    "error_message": self.TRANS_CODE.GENERAL.ERROR_CODE.X101,
-                    "error_reference": [{
-                        "time_occurred": "00:00",
-                        "entity": "recording",
-                        "transcript": "",
-                        "detail": f"AmplifiedVoice Error Code , Not 200: {response.text}"
-                    },],
-                }
-            ]
-            recording.duration = 0
-            recording.transcript = None
-
-            document = {
-                    "document_name": recording.document_name,
-                    "document_id": recording.document_id,
-                    "document_title": recording.document_title,
-                    "profile_id": recording.profile_id,
-                    "first_name": recording.first_name,
-                    "last_name": recording.last_name,
-                    "sale_company": recording.sale_company,
-                    "sale_employee_id": recording.sale_employee_id,
-                    "sale_employee_name": recording.sale_employee_name,
-                    "document_uploaded_by_id": recording.document_uploaded_by_id,
-                    "document_uploaded_by_name": recording.document_uploaded_by_name,
-                    "document_uploaded_at": recording.document_uploaded_at,
-                    "success": recording.success,
-                    "duration": recording.duration,
-                    "transcript": recording.transcript,
-                    "error_code_list": recording.error_code_list,
-                    "created_at": datetime.now(pytz.utc),
-                    "modified_at": datetime.now(pytz.utc),
-                }
-            self.ai_sale_logs.collection.insert_one(document=document)
-            return self.TRANS_CODE.GENERAL.ERROR_CODE.X101
-
-        else:
-            response = response.json()
-
-        if response == {}:
-            recording.success = False
-            recording.duration = 0
-            recording.transcript = None
-            recording.error_code_list = [
-                {
-                    "error_code": "N/A",
-                    "error_message": self.TRANS_CODE.GENERAL.ERROR_CODE.X101,
-                    "error_reference": [{
-                        "time_occurred": "00:00",
-                        "entity": "recording",
-                        "transcript": "",
-                        "detail": "AmplifiedVoice Error, No response returned"
-                    },],
-                }
-            ]
-
-            document = {
-                "document_name": recording.document_name,
-                "document_id": recording.document_id,
-                "document_title": recording.document_title,
-                "profile_id": recording.profile_id,
-                "first_name": recording.first_name,
-                "last_name": recording.last_name,
-                "sale_company": recording.sale_company,
-                "sale_employee_id": recording.sale_employee_id,
-                "sale_employee_name": recording.sale_employee_name,
-                "document_uploaded_by_id": recording.document_uploaded_by_id,
-                "document_uploaded_by_name": recording.document_uploaded_by_name,
-                "document_uploaded_at": recording.document_uploaded_at,
-                "success": recording.success,
-                "duration": recording.duration,
-                "transcript": recording.transcript,
-                "error_code_list": recording.error_code_list,
-                "created_at": datetime.now(pytz.utc),
-                "modified_at": datetime.now(pytz.utc),
+    def _mark_failed(self, recording: RecordingModel, error_message: str, detail: str):
+        recording.success = False
+        recording.duration = 0
+        recording.transcript = None
+        recording.error_code_list = [
+            {
+                "error_code": "N/A",
+                "error_message": error_message,
+                "error_reference": [{
+                    "time_occurred": "00:00",
+                    "entity": "recording",
+                    "transcript": "",
+                    "detail": detail,
+                }],
             }
-            self.ai_sale_logs.collection.insert_one(document=document)
-            return self.TRANS_CODE.GENERAL.ERROR_CODE.X101
-        else:
+        ]
+
+    DRY_RUN_COLUMNS = [
+        "document_name", "document_id", "profile_id", "client_name", "sales_employee", "sales_company",
+        "document_uploaded_at", "duration_min", "result", "error_code", "error_message",
+        "time_occurred", "verbatim", "details", "transcript_file",
+    ]
+
+    def _write_dry_run_rows(self, recording: RecordingModel):
+        """One CSV row per flag (or one 'No Issue' row), same idea as the Make.com sheet."""
+        transcript_file = ""
+        if recording.transcript:
+            text = recording.transcript
             try:
-                recording.error_code_list = response["error_code_list"]
-                recording.transcript = response["transcript"]
-                recording.duration = response["duration"]
-                if recording.error_code_list == []:
-                    recording.success = True
-                else:
-                    recording.success = False
-            except:
-                recording.success = False
-                recording.duration = 0
-                recording.transcript = None
-                recording.error_code_list = [
-                    {
-                        "error_code": "N/A",
-                        "error_message": self.TRANS_CODE.GENERAL.ERROR_CODE.X101,
-                        "error_reference": [{
-                            "time_occurred": "00:00",
-                            "entity": "recording",
-                            "transcript": "",
-                            "detail": "AmplifiedVoice Error, Can't parse data from response"
-                        },],
-                    }
-                ]
+                text = base64.b64decode(text, validate=True).decode("utf-8")
+            except Exception:
+                pass  # already plain text
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", recording.document_name)
+            transcript_file = os.path.join("transcripts", f"{safe}.txt")
+            with open(os.path.join(self.dry_run_dir, transcript_file), "w", encoding="utf-8") as f:
+                f.write(text)
 
-                document = {
-                    "document_name": recording.document_name,
-                    "document_id": recording.document_id,
-                    "document_title": recording.document_title,
-                    "profile_id": recording.profile_id,
-                    "first_name": recording.first_name,
-                    "last_name": recording.last_name,
-                    "sale_company": recording.sale_company,
-                    "sale_employee_id": recording.sale_employee_id,
-                    "sale_employee_name": recording.sale_employee_name,
-                    "document_uploaded_by_id": recording.document_uploaded_by_id,
-                    "document_uploaded_by_name": recording.document_uploaded_by_name,
-                    "document_uploaded_at": recording.document_uploaded_at,
-                    "success": recording.success,
-                    "duration": recording.duration,
-                    "transcript": recording.transcript,
-                    "error_code_list": recording.error_code_list,
-                    "created_at": datetime.now(pytz.utc),
-                    "modified_at": datetime.now(pytz.utc),
-                }
-                self.ai_sale_logs.collection.insert_one(document=document)
-                return self.TRANS_CODE.GENERAL.ERROR_CODE.X101
+        base = {
+            "document_name": recording.document_name,
+            "document_id": recording.document_id,
+            "profile_id": recording.profile_id,
+            "client_name": f"{recording.first_name} {recording.last_name}",
+            "sales_employee": recording.sale_employee_name,
+            "sales_company": recording.sale_company,
+            "document_uploaded_at": str(recording.document_uploaded_at),
+            "duration_min": round((recording.duration or 0) / 60, 1),
+            "result": "PASS" if recording.success else "FAIL",
+            "transcript_file": transcript_file,
+        }
+        rows = []
+        for e in recording.error_code_list or []:
+            for ref in e.get("error_reference") or [{}]:
+                rows.append({**base, "error_code": e.get("error_code"), "error_message": e.get("error_message"),
+                             "time_occurred": ref.get("time_occurred", ""), "verbatim": ref.get("transcript", ""),
+                             "details": ref.get("detail", "")})
+        if not rows:
+            rows.append({**base, "error_code": "200", "error_message": "No Issue",
+                         "time_occurred": "", "verbatim": "", "details": ""})
 
-        # ******** log to mongo
-        
+        new_file = not os.path.exists(self.dry_run_csv)
+        # utf-8-sig so Excel opens it with the right characters
+        with open(self.dry_run_csv, "a", newline="", encoding="utf-8-sig" if new_file else "utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=self.DRY_RUN_COLUMNS)
+            if new_file:
+                writer.writeheader()
+            writer.writerows(rows)
 
+    def _save_log(self, recording: RecordingModel):
+        if self.dry_run:
+            codes = [e.get("error_code") for e in (recording.error_code_list or [])]
+            print(f"   [DRY RUN] would log to Mongo: success={recording.success} duration={recording.duration} codes={codes}")
+            for e in recording.error_code_list or []:
+                for ref in e.get("error_reference") or []:
+                    quote = str(ref.get("transcript") or "").replace("\n", "\n            ")
+                    print(f"      {e.get('error_code')} @{ref.get('time_occurred')}: {quote[:600]}")
+                    print(f"         why: {str(ref.get('detail') or '')[:300]}")
+            try:
+                self._write_dry_run_rows(recording)
+            except Exception as ex:  # the review file must never stop the run
+                print(f"   [DRY RUN] couldn't write the review file: {ex}")
+            return
         document = {
             "document_name": recording.document_name,
             "document_id": recording.document_id,
@@ -473,13 +350,76 @@ class AISaleService:
             "document_uploaded_by_name": recording.document_uploaded_by_name,
             "document_uploaded_at": recording.document_uploaded_at,
             "success": recording.success,
-            "duration": response["duration"],
-            "transcript": response["transcript"],
+            "duration": recording.duration,
+            "transcript": recording.transcript,
             "error_code_list": recording.error_code_list,
             "created_at": datetime.now(pytz.utc),
             "modified_at": datetime.now(pytz.utc),
         }
         self.ai_sale_logs.collection.insert_one(document=document)
+
+    # ********************************************************************************************************
+    # Solo Handling
+    # ********************************************************************************************************
+    def handling(self, recording: RecordingModel, general_error_list: str):
+        # ********  Check existing in mongo
+        if self.ai_sale_logs.collection.find_one(
+            {"document_id": recording.document_id}
+        ):
+            return self.TRANS_CODE.GENERAL.ERROR_CODE.X100
+
+        # ******** validate audio file
+        if not self.validation_service.valid_audio_file(
+            file_path=recording.document_name
+        ):
+            self._mark_failed(
+                recording,
+                error_message=self.TRANS_CODE.GENERAL.ERROR_CODE.F101,
+                detail="File Uploaded Is Not An Audio File",
+            )
+            self._save_log(recording)
+            return self.TRANS_CODE.GENERAL.ERROR_CODE.F101
+
+        # ********  Get Recording URL
+        print("   -> Fetching recording URL and computing settlement figures...")
+        recording.recording_url = self.crm_api_service.get_recordings_url(
+            document_id=recording.document_id
+        )
+
+        # ********  Calculate Weight Percentage + Estimated Pay Off Amount
+        recording.weight_percentage = self.crm_api_service.calculate_weight_percentage(
+            profile_id=recording.profile_id
+        )
+        recording.estimated_pay_off_amount = self.crm_api_service.calculate_estimated_pay_off_amount(
+            recording=recording
+        )
+
+        # ********  Transcribe + compliance audit (in code - replaces the n8n webhook)
+        # Transient errors (network, rate limits) are NOT caught here: they bubble up to
+        # handleTask, which sends a failure alert, and the recording is retried next run.
+        try:
+            result = self.auditor_service.process(recording=recording)
+        except AuditPermanentError as e:
+            print(f"   -> Recording can't be audited: {e}")
+            self._mark_failed(
+                recording,
+                error_message=self.TRANS_CODE.GENERAL.ERROR_CODE.X101,
+                detail=f"Auditor error: {e}",
+            )
+            self._save_log(recording)
+            return self.TRANS_CODE.GENERAL.ERROR_CODE.X101
+
+        recording.error_code_list = result["error_code_list"]
+        recording.transcript = result["transcript"]
+        recording.duration = result["duration"]
+        recording.success = recording.error_code_list == []
+        print(
+            f"   -> Audit result: {'PASS' if recording.success else 'FAIL'} "
+            f"{[e['error_code'] for e in recording.error_code_list]}"
+        )
+
+        # ******** log to mongo
+        self._save_log(recording)
 
     # ********************************************************************************************************
     # MAIN HANDLING
@@ -507,7 +447,9 @@ class AISaleService:
                 recording.profile_status = profile_info["statusName"]
                 recording.enrolled_date = profile_info["enrolledDate"]
 
-                if Action != self.TRANS_CODE.GENERAL.ERROR_CODE.X100:
+                if Action != self.TRANS_CODE.GENERAL.ERROR_CODE.X100 and self.dry_run:
+                    print("   [DRY RUN] skipped Make.com reports")
+                elif Action != self.TRANS_CODE.GENERAL.ERROR_CODE.X100:
                     # Send to Gchat for other cases except X100
                     self.reporting_service.push_blank_call_to_make_report(
                         recording=recording)
@@ -524,9 +466,10 @@ class AISaleService:
                     f"Error processing recording {recording.document_id} "
                     f"({recording.document_name}): {str(e)}"
                 )
-                self.reporting_service.send_failure_alert(
-                    recording=recording, error=str(e)
-                )
+                if not self.dry_run:
+                    self.reporting_service.send_failure_alert(
+                        recording=recording, error=str(e)
+                    )
 
             print(
                 f"------------------------------ [{idx}/{total}] Done "

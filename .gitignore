@@ -6,3 +6,6 @@ src/config/config.ini
 src/config.ini
 src/recordings/
 src/transcript/
+polling-apps-b156a66d6763.json
+# dry-run review files (contain client data)
+dry_run_output/
